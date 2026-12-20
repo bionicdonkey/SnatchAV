@@ -1,0 +1,8 @@
+.hero-icon {
+  -gtk-icon-size: 72px;
+  padding: 24px;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.1);
+}
+.scan-card { padding: 18px 12px; }
+.scan-card image { -gtk-icon-size: 28px; }

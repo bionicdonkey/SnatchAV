@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=SnatchAV
+GenericName=Antivirus
+Comment=Scan files and folders with ClamAV
+Exec=@BIN@ --scan %F
+Icon=app.snatchav.SnatchAV
+Terminal=false
+Categories=Utility;Security;GTK;
+Keywords=antivirus;virus;malware;clamav;scan;
+StartupNotify=true
+Actions=quick-scan;
+
+[Desktop Action quick-scan]
+Name=Quick Scan
+Exec=@BIN@ --quick-scan

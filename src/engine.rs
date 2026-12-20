@@ -1,0 +1,522 @@
+//! ClamAV process handling. No GTK in here so it can be tested on its own.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_channel::Sender;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    /// The running `clamd` daemon (signatures already loaded).
+    Daemon,
+    /// Standalone `clamscan`.
+    Standalone,
+}
+
+#[derive(Clone, Debug)]
+pub struct Threat {
+    pub path: PathBuf,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub scanned: u64,
+    pub unreadable: u64,
+    pub threats: Vec<Threat>,
+    pub cancelled: bool,
+    pub seconds: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Counting(u64),
+    Loading,
+    Progress { done: u64, total: u64, current: PathBuf },
+    Threat(Threat),
+    Finished(Summary),
+}
+
+/// Lets the UI stop a scan that is running on another thread.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+pub struct Request {
+    pub roots: Vec<PathBuf>,
+    pub excluded: Vec<PathBuf>,
+    pub include_hidden: bool,
+    /// Fail rather than fall back to the slow standalone scanner.
+    pub require_daemon: bool,
+}
+
+pub fn installed() -> bool {
+    version().is_some()
+}
+
+/// Output of `clamscan --version`, e.g. `ClamAV 1.4.2/27500/Mon Jan  6 ...`.
+pub fn version() -> Option<String> {
+    let out = Command::new("clamscan").args(database_arg()).arg("--version").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// (engine version, signature database description)
+pub fn describe_version(raw: &str) -> (String, Option<String>) {
+    let mut parts = raw.splitn(3, '/');
+    let engine = parts.next().unwrap_or(raw).to_string();
+    let db = match (parts.next(), parts.next()) {
+        (Some(number), Some(date)) => Some(format!("Version {number} · {date}")),
+        _ => None,
+    };
+    (engine, db)
+}
+
+/// Optional override of the signature directory.
+fn database_arg() -> Option<OsString> {
+    std::env::var_os("SNATCHAV_DB").map(|dir| {
+        let mut arg = OsString::from("--database=");
+        arg.push(dir);
+        arg
+    })
+}
+
+pub fn daemon_running() -> bool {
+    Command::new("clamdscan")
+        .args(["--ping", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn daemon_client_installed() -> bool {
+    Command::new("clamdscan")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn detect_engine() -> Engine {
+    // A custom database only applies to clamscan.
+    if database_arg().is_some() {
+        return Engine::Standalone;
+    }
+    if daemon_running() {
+        Engine::Daemon
+    } else {
+        Engine::Standalone
+    }
+}
+
+fn command(engine: Engine) -> Command {
+    let mut cmd = match engine {
+        Engine::Daemon => {
+            let mut c = Command::new("clamdscan");
+            // clamd runs as its own user; pass open descriptors so it can read our files.
+            c.arg("--fdpass");
+            c
+        }
+        Engine::Standalone => {
+            let mut c = Command::new("clamscan");
+            c.args(database_arg());
+            c
+        }
+    };
+    cmd.args(["--stdout", "--no-summary"]);
+    cmd
+}
+
+#[derive(Debug, PartialEq)]
+enum Line {
+    Found(PathBuf, String),
+    Scanned(PathBuf),
+    Failed(PathBuf),
+    Other,
+}
+
+fn parse_line(line: &[u8]) -> Line {
+    let Some(split) = line.windows(2).rposition(|w| w == b": ") else {
+        return Line::Other;
+    };
+    let path = PathBuf::from(OsString::from_vec(line[..split].to_vec()));
+    if !path.is_absolute() {
+        return Line::Other;
+    }
+    let status = String::from_utf8_lossy(&line[split + 2..]);
+    if let Some(signature) = status.strip_suffix(" FOUND") {
+        Line::Found(path, signature.to_string())
+    } else if status == "OK" || status == "Empty file" {
+        Line::Scanned(path)
+    } else if status.ends_with("ERROR") || status == "Access denied" {
+        Line::Failed(path)
+    } else {
+        Line::Other
+    }
+}
+
+struct FileList {
+    /// Newline-separated paths for `--file-list`.
+    list: PathBuf,
+    listed: u64,
+    /// Names containing a newline cannot go in the list; they are scanned one by one.
+    awkward: Vec<PathBuf>,
+    unreadable: u64,
+}
+
+impl Drop for FileList {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.list);
+    }
+}
+
+fn collect(req: &Request, cancel: &Cancel, tx: &Sender<Event>) -> std::io::Result<FileList> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let list = dir.join(format!(
+        "snatchav-{}-{}.list",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&list)?;
+    let mut out = BufWriter::new(file);
+    let mut found = FileList { list, listed: 0, awkward: Vec::new(), unreadable: 0 };
+
+    let mut stack = Vec::new();
+    for root in &req.roots {
+        // Follow a symlink the user picked explicitly, but none found while walking.
+        match fs::canonicalize(root) {
+            Ok(p) => stack.push((p, true)),
+            Err(_) => found.unreadable += 1,
+        }
+    }
+
+    let mut last = Instant::now();
+    while let Some((path, is_root)) = stack.pop() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if req.excluded.iter().any(|e| path.starts_with(e)) {
+            continue;
+        }
+        let hidden = path.file_name().is_some_and(|n| n.as_bytes().starts_with(b"."));
+        if hidden && !is_root && !req.include_hidden {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            found.unreadable += 1;
+            continue;
+        };
+        if meta.is_dir() {
+            match fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(e) => stack.push((e.path(), false)),
+                            Err(_) => found.unreadable += 1,
+                        }
+                    }
+                }
+                Err(_) => found.unreadable += 1,
+            }
+        } else if meta.is_file() {
+            if File::open(&path).is_err() {
+                found.unreadable += 1;
+            } else if path.as_os_str().as_bytes().contains(&b'\n') {
+                found.awkward.push(path);
+            } else {
+                out.write_all(path.as_os_str().as_bytes())?;
+                out.write_all(b"\n")?;
+                found.listed += 1;
+                if last.elapsed() > Duration::from_millis(100) {
+                    last = Instant::now();
+                    let _ = tx.send_blocking(Event::Counting(found.listed));
+                }
+            }
+        }
+    }
+    out.flush()?;
+    Ok(found)
+}
+
+/// Runs one scanner process, feeding each stdout line to `on_line`.
+/// Returns the exit code (None if killed) and captured stderr.
+fn run(
+    mut cmd: Command,
+    cancel: &Cancel,
+    mut on_line: impl FnMut(&[u8]),
+) -> std::io::Result<(Option<i32>, String)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    *cancel.child.lock().unwrap() = Some(child);
+    if cancel.is_cancelled() {
+        cancel.cancel();
+    }
+
+    // Drain stderr concurrently so a chatty scanner can't block on a full pipe.
+    let errors = std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > 2048 {
+                tail.drain(..tail.len() - 2048);
+            }
+        }
+        String::from_utf8_lossy(&tail).trim().to_string()
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        on_line(&line);
+    }
+
+    let child = cancel.child.lock().unwrap().take();
+    let code = match child {
+        Some(mut c) => c.wait()?.code(),
+        None => None,
+    };
+    Ok((code, errors.join().unwrap_or_default()))
+}
+
+/// Blocking; call from a worker thread. Always ends with `Event::Finished`.
+pub fn scan(req: Request, cancel: Cancel, tx: Sender<Event>) {
+    let start = Instant::now();
+    let mut summary = Summary::default();
+    if let Err(e) = scan_inner(&req, &cancel, &tx, &mut summary) {
+        summary.error = Some(e.to_string());
+    }
+    summary.cancelled = cancel.is_cancelled();
+    summary.seconds = start.elapsed().as_secs();
+    let _ = tx.send_blocking(Event::Finished(summary));
+}
+
+fn scan_inner(
+    req: &Request,
+    cancel: &Cancel,
+    tx: &Sender<Event>,
+    summary: &mut Summary,
+) -> std::io::Result<()> {
+    let files = collect(req, cancel, tx)?;
+    summary.unreadable = files.unreadable;
+    let total = files.listed + files.awkward.len() as u64;
+    if cancel.is_cancelled() || total == 0 {
+        return Ok(());
+    }
+
+    let _ = tx.send_blocking(Event::Loading);
+    let engine = if req.require_daemon { Engine::Daemon } else { detect_engine() };
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut failure = None;
+
+    if files.listed > 0 {
+        let mut cmd = command(engine);
+        let mut arg = OsString::from("--file-list=");
+        arg.push(&files.list);
+        cmd.arg(arg);
+        let (code, stderr) = run(cmd, cancel, |line| {
+            let current = match parse_line(line) {
+                Line::Found(path, signature) => {
+                    summary.scanned += 1;
+                    let threat = Threat { path: path.clone(), signature };
+                    summary.threats.push(threat.clone());
+                    let _ = tx.send_blocking(Event::Threat(threat));
+                    path
+                }
+                Line::Scanned(path) => {
+                    summary.scanned += 1;
+                    path
+                }
+                Line::Failed(path) => {
+                    summary.unreadable += 1;
+                    path
+                }
+                Line::Other => return,
+            };
+            if last.elapsed() > Duration::from_millis(100) {
+                last = Instant::now();
+                let done = summary.scanned;
+                let _ = tx.send_blocking(Event::Progress { done, total, current });
+            }
+        })?;
+        // 0 = clean, 1 = threats found, anything else = trouble.
+        if !matches!(code, Some(0) | Some(1)) {
+            failure = Some(stderr);
+        }
+    }
+
+    for path in &files.awkward {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let mut cmd = command(engine);
+        cmd.arg("--").arg(path);
+        let mut output = Vec::new();
+        let (code, _) = run(cmd, cancel, |line| {
+            output.extend_from_slice(line);
+            output.push(b'\n');
+        })?;
+        match code {
+            Some(0) => summary.scanned += 1,
+            Some(1) => {
+                summary.scanned += 1;
+                let text = String::from_utf8_lossy(&output);
+                let signature = text
+                    .trim_end()
+                    .strip_suffix(" FOUND")
+                    .and_then(|t| t.rsplit_once(": "))
+                    .map_or_else(|| "Unknown threat".into(), |(_, s)| s.to_string());
+                let threat = Threat { path: path.clone(), signature };
+                summary.threats.push(threat.clone());
+                let _ = tx.send_blocking(Event::Threat(threat));
+            }
+            _ => summary.unreadable += 1,
+        }
+    }
+
+    if let Some(stderr) = failure.filter(|_| !cancel.is_cancelled()) {
+        // Per-file errors also exit 2; only treat it as fatal if files went unaccounted for.
+        if summary.scanned + summary.unreadable < total {
+            let reason = stderr.lines().last().unwrap_or("the scanner stopped unexpectedly");
+            summary.error = Some(reason.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Blocking scan of a few specific files, for real-time protection.
+pub fn scan_files(files: Vec<PathBuf>, excluded: Vec<PathBuf>) -> Result<Vec<Threat>, String> {
+    let request = Request { roots: files, excluded, include_hidden: true, require_daemon: true };
+    let (tx, rx) = async_channel::unbounded();
+    scan(request, Cancel::default(), tx);
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Finished(summary) = event {
+            return match summary.error {
+                Some(e) if summary.threats.is_empty() => Err(e),
+                _ => Ok(summary.threats),
+            };
+        }
+    }
+    Err("the scan did not finish".into())
+}
+
+pub fn service_active(name: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", name])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Blocking. Runs freshclam with a polkit prompt.
+pub fn update_definitions() -> Result<(), String> {
+    let freshclam = ["/usr/bin/freshclam", "/usr/local/bin/freshclam"]
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .ok_or("freshclam is not installed")?;
+    let out = Command::new("pkexec")
+        .arg(freshclam)
+        .output()
+        .map_err(|e| format!("Could not run pkexec: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if matches!(out.status.code(), Some(126) | Some(127)) {
+        return Err("Authorisation was cancelled".into());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    Err(text.lines().last().unwrap_or("freshclam failed").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scanner_lines() {
+        assert_eq!(
+            parse_line(b"/tmp/a: b.txt: Eicar-Test-Signature FOUND"),
+            Line::Found("/tmp/a: b.txt".into(), "Eicar-Test-Signature".into())
+        );
+        assert_eq!(parse_line(b"/tmp/x: OK"), Line::Scanned("/tmp/x".into()));
+        assert_eq!(parse_line(b"/tmp/x: Can't open file ERROR"), Line::Failed("/tmp/x".into()));
+        assert_eq!(parse_line(b"LibClamAV Warning: something"), Line::Other);
+    }
+
+    /// Needs clamscan and SNATCHAV_DB holding a signature for the marker below.
+    #[test]
+    #[ignore]
+    fn end_to_end() {
+        let dir = std::env::temp_dir().join(format!("snatchav-e2e-{}", std::process::id()));
+        fs::create_dir_all(dir.join("skip")).unwrap();
+        for name in ["bad.bin", "odd\nname.bin", ".hidden.bin", "skip/excluded.bin"] {
+            fs::write(dir.join(name), b"SNATCHAV-TEST-MARKER").unwrap();
+        }
+        fs::write(dir.join("clean.txt"), b"hello").unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let req = Request {
+            roots: vec![dir.clone()],
+            excluded: vec![dir.join("skip")],
+            include_hidden: true,
+            require_daemon: false,
+        };
+        scan(req, Cancel::default(), tx);
+        let mut summary = None;
+        while let Ok(event) = rx.try_recv() {
+            if let Event::Finished(s) = event {
+                summary = Some(s);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        let summary = summary.unwrap();
+        assert_eq!(summary.error, None);
+        assert_eq!(summary.scanned, 4);
+        assert_eq!(summary.threats.len(), 3);
+    }
+}
