@@ -11,6 +11,14 @@ A small GTK 4 / libadwaita frontend for [ClamAV](https://www.clamav.net/) on Lin
 - Real-time protection for download and startup folders
 - "Scan with SnatchAV" in the GNOME / Zorin Files and Lorin Explorer context menus
 
+| Protected | Threat found |
+| --- | --- |
+| ![Home screen showing Protected, with scan buttons and real-time protection on](docs/screenshots/protected.png) | ![A detected EICAR test file with Exclude and Quarantine buttons](docs/screenshots/threat.png) |
+
+| Scanning | Dark mode |
+| --- | --- |
+| ![Scan in progress with a progress bar and file count](docs/screenshots/scanning.png) | ![The home screen in dark mode](docs/screenshots/dark.png) |
+
 ## Real-time protection
 
 Turn it on from the main window. New and changed files in Downloads, Desktop, `~/.local/bin`,
@@ -73,7 +81,13 @@ A running instance receives these commands.
   shares; use Custom Scan to check one.
 - Files the current user cannot read are counted and reported as not scanned.
 - Symbolic links found inside a folder are not followed.
-- ClamAV's size limits apply: by default `clamd` skips files over 25 MB and reports them as clean.
+- Files over a size limit are not checked, and SnatchAV says so: in scan results, History and
+  real-time notifications. Preferences sets the limits (default 500 MB per file, 1000 MB
+  unpacked per archive, at most 2000 MB per file).
+- The ClamAV service has its own, lower limits (Debian and Ubuntu: 25 MB per file, 100 MB per
+  archive). **Apply limits…** in Preferences (installed package only) writes yours to
+  `/etc/clamav/clamd.conf` after a password prompt and restarts the service. It also sets
+  `AlertExceedsMax`, without which the service reports a partly unpacked archive as clean.
 
 ## Tests
 

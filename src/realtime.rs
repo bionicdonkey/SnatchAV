@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_channel::Sender;
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 
+use crate::limits::Limits;
 use crate::engine::{self, Threat};
 use crate::store::AllowList;
 
@@ -36,6 +37,8 @@ pub enum Event {
     /// `clamd` became reachable or stopped answering.
     Service(bool),
     Detected(Threat),
+    /// Over a size limit, so not checked.
+    TooLarge(PathBuf),
 }
 
 /// Stops the monitor threads when dropped.
@@ -54,6 +57,7 @@ impl Monitor {
         roots: Vec<Root>,
         excluded: Vec<PathBuf>,
         allow: AllowList,
+        limits: Limits,
         tx: Sender<Event>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -71,7 +75,7 @@ impl Monitor {
         let (files, queue) = mpsc::channel::<PathBuf>();
         {
             let (stop, tx) = (stop.clone(), tx.clone());
-            std::thread::spawn(move || scan_loop(queue, excluded, allow, stop, tx));
+            std::thread::spawn(move || scan_loop(queue, excluded, allow, limits, stop, tx));
         }
         {
             let stop = stop.clone();
@@ -230,12 +234,15 @@ fn scan_loop(
     queue: mpsc::Receiver<PathBuf>,
     excluded: Vec<PathBuf>,
     allow: AllowList,
+    limits: Limits,
     stop: Arc<AtomicBool>,
     tx: Sender<Event>,
 ) {
     let mut waiting: VecDeque<PathBuf> = VecDeque::new();
     let mut queued: HashSet<PathBuf> = HashSet::new();
     let mut online = None;
+    // A big download is written in bursts; report each version of it once.
+    let mut reported = HashSet::new();
     let mut checked = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
@@ -273,9 +280,15 @@ fn scan_loop(
         if wanted.is_empty() {
             continue;
         }
-        match engine::scan_files(wanted, excluded.clone()) {
-            Ok(threats) => {
-                for threat in threats {
+        match engine::scan_files(wanted, excluded.clone(), limits) {
+            Ok(summary) => {
+                for path in summary.too_large {
+                    let version = fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+                    if reported.insert((path.clone(), version)) {
+                        let _ = tx.send_blocking(Event::TooLarge(path));
+                    }
+                }
+                for threat in summary.threats {
                     let _ = tx.send_blocking(Event::Detected(threat));
                 }
             }
@@ -335,6 +348,7 @@ mod tests {
             vec![Root { path: watched.clone(), depth: 3 }],
             vec![watched.join("ignored"), watched.join("skip.bin")],
             allow.clone(),
+            Limits::from_mb(500, 1000),
             tx,
         )
         .unwrap();

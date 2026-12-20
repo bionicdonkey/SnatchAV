@@ -1,5 +1,6 @@
 mod brand;
 mod engine;
+mod limits;
 mod realtime;
 mod store;
 mod tray;
@@ -15,6 +16,20 @@ use gtk::{gio, glib};
 pub const APP_ID: &str = "app.snatchav.SnatchAV";
 
 fn main() -> glib::ExitCode {
+    // Runs as root via pkexec, so handle it before any GTK or user settings.
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, file, scan] = args.as_slice() {
+        if flag == "--apply-clamd-limits" {
+            return match limits::apply_as_root(file, scan) {
+                Ok(()) => glib::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    glib::ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)

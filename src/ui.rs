@@ -8,6 +8,7 @@ use gtk::{gio, glib};
 
 use crate::brand::{self, Health};
 use crate::engine::{self, Cancel, Event, Request, Summary, Threat};
+use crate::limits::{self, Limits};
 use crate::realtime::{self, Monitor, Root};
 use crate::store::{self, Config, Frequency, LastRuns, Quarantine, Record, UnresolvedList};
 use crate::tray::{Agent, Command};
@@ -308,13 +309,7 @@ fn set_autostart(enabled: bool) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe()?;
-    // Linux marks the path this way once the running binary has been replaced.
-    let exe = exe
-        .to_str()
-        .and_then(|e| e.strip_suffix(" (deleted)"))
-        .map_or_else(|| exe.clone(), PathBuf::from);
-    std::fs::create_dir_all(path.parent().expect("has parent"))?;
+    let exe = limits::current_exe()?;
     // An installed package is found on PATH, so the entry survives moves within it.
     let exe = if exe.starts_with("/usr") { PathBuf::from("snatchav") } else { exe };
     std::fs::write(
@@ -447,14 +442,17 @@ impl Ui {
             .build();
         let header = adw::HeaderBar::builder().title_widget(&switcher).build();
         let brand_mark = gtk::DrawingArea::builder()
-            .content_width(22)
-            .content_height(22)
+            .content_width(28)
+            .content_height(28)
             .valign(gtk::Align::Center)
             .build();
         brand_mark.set_draw_func(|_, cr, w, h| brand::shield(cr, f64::from(w.min(h)), Health::Good, false));
         let brand_box = gtk::Box::builder().spacing(8).margin_start(6).build();
         brand_box.append(&brand_mark);
-        brand_box.append(&gtk::Label::builder().label("SnatchAV").css_classes(["wordmark"]).build());
+        let brand_name = gtk::Box::builder().orientation(gtk::Orientation::Vertical).valign(gtk::Align::Center).build();
+        brand_name.append(&gtk::Label::builder().label("SnatchAV").xalign(0.0).css_classes(["wordmark"]).build());
+        brand_name.append(&gtk::Label::builder().label("Powered by ClamAV").xalign(0.0).css_classes(["powered-by"]).build());
+        brand_box.append(&brand_name);
         header.pack_start(&brand_box);
         let menu = gio::Menu::new();
         menu.append(Some("Preferences"), Some("app.preferences"));
@@ -745,6 +743,7 @@ impl Ui {
             watch_roots(&self.config.borrow().watched),
             [vec![self.quarantine.dir().to_path_buf()], self.exclusions()].concat(),
             self.quarantine.allow_list(),
+            self.config.borrow().limits(),
             tx,
         );
         match started {
@@ -766,6 +765,7 @@ impl Ui {
                     }
                     realtime::Event::Service(up) => this.service.set(Some(up)),
                     realtime::Event::Detected(threat) => this.realtime_hit(threat),
+                    realtime::Event::TooLarge(path) => this.realtime_skip(path),
                 }
                 this.refresh_status();
                 this.update_tray();
@@ -792,6 +792,7 @@ impl Ui {
             scanned: 1,
             threats: 1,
             unreadable: 0,
+            skipped: 0,
             outcome: outcome.clone(),
             path: Some(path.clone()),
         }));
@@ -831,6 +832,28 @@ impl Ui {
         }
     }
 
+    fn realtime_skip(self: &Rc<Self>, path: PathBuf) {
+        let path = path.to_string_lossy().into_owned();
+        self.report(store::add_history(Record {
+            when: store::now(),
+            kind: "Real-time".into(),
+            scanned: 0,
+            threats: 0,
+            unreadable: 0,
+            skipped: 1,
+            outcome: "not checked, too large".into(),
+            path: Some(path.clone()),
+        }));
+        self.refresh_history();
+
+        let title = "File not checked: over the size limit";
+        self.toast(title);
+        let note = gio::Notification::new(title);
+        note.set_body(Some(&glib::markup_escape_text(&path)));
+        note.set_default_action("app.show");
+        self.app.send_notification(None, &note);
+    }
+
     fn refresh_status(self: &Rc<Self>) {
         let version = engine::version();
         self.available.set(version.is_some());
@@ -839,6 +862,10 @@ impl Ui {
         self.refresh_protection_row();
 
         self.last_scan.set_subtitle(&match &last {
+            Some(r) if r.skipped > 0 => format!(
+                "{} · {} · {} · {} not checked",
+                r.kind, when_text(r.when), r.outcome, plural(r.skipped, "file")
+            ),
             Some(r) => format!("{} · {} · {}", r.kind, when_text(r.when), r.outcome),
             None => "Never".into(),
         });
@@ -981,6 +1008,9 @@ impl Ui {
             if r.unreadable > 0 {
                 detail += &format!(" · {} not scanned", r.unreadable);
             }
+            if r.skipped > 0 {
+                detail += &format!(" · {} too large", r.skipped);
+            }
             let detail = match &r.path {
                 Some(path) => format!("{} · {path}", when_text(r.when)),
                 None => detail,
@@ -988,7 +1018,7 @@ impl Ui {
             let entry = row(&format!("{} — {}", r.kind, r.outcome), &detail);
             let icon = if r.threats > 0 {
                 "security-low-symbolic"
-            } else if r.outcome == "completed" {
+            } else if r.outcome == "completed" && r.skipped == 0 {
                 "security-high-symbolic"
             } else {
                 "dialog-warning-symbolic"
@@ -1138,7 +1168,8 @@ impl Ui {
         excluded.extend(self.exclusions().into_iter().filter(|e| {
             !job.roots.iter().any(|r| std::fs::canonicalize(r).is_ok_and(|r| r.starts_with(e)))
         }));
-        let request = Request { roots: job.roots, excluded, include_hidden, require_daemon: false };
+        let limits = self.config.borrow().limits();
+        let request = Request { roots: job.roots, excluded, include_hidden, require_daemon: false, limits };
 
         let (tx, rx) = async_channel::bounded(256);
         std::thread::spawn(move || engine::scan(request, cancel, tx));
@@ -1241,6 +1272,7 @@ impl Ui {
             scanned: s.scanned,
             threats,
             unreadable: s.unreadable,
+            skipped: s.too_large.len() as u64,
             outcome: outcome.into(),
             path: None,
         }));
@@ -1251,14 +1283,32 @@ impl Ui {
             (Health::Bad, "Scan failed".into())
         } else if s.cancelled {
             (Health::Warn, "Scan cancelled".into())
-        } else if s.scanned == 0 {
+        } else if s.scanned == 0 && s.too_large.is_empty() {
             (Health::Warn, "Nothing was scanned".into())
+        } else if !s.too_large.is_empty() {
+            (Health::Warn, "No threats found, but not everything was checked".into())
         } else {
             (Health::Good, "No threats found".into())
         };
         let mut detail = format!("{} scanned in {}m {:02}s", plural(s.scanned, "file"), s.seconds / 60, s.seconds % 60);
         if s.unreadable > 0 {
             detail += &format!("\n{} could not be read and were not scanned", plural(s.unreadable, "item"));
+        }
+        if !s.too_large.is_empty() {
+            const SHOWN: usize = 5;
+            let count = s.too_large.len();
+            detail += &format!(
+                "\n\n{} not fully checked because of scan limits (largest file {} MB):",
+                plural(count as u64, "file"),
+                s.file_limit / limits::MIB
+            );
+            for path in s.too_large.iter().take(SHOWN) {
+                detail += &format!("\n{}", path.display());
+            }
+            if count > SHOWN {
+                detail += &format!("\nand {} more", count - SHOWN);
+            }
+            detail += "\nThe limits are in Preferences.";
         }
         if let Some(error) = &s.error {
             detail += &format!("\n{error}");
@@ -1374,6 +1424,15 @@ impl Ui {
         self.path_rows(&protection, &config.watched, watched);
         protection.add(&self.add_path_button(&dialog, "Watch another folder…", true, watched));
         page.add(&protection);
+        page.add(&self.size_group());
+        let before = config.limits();
+        let this = self.clone();
+        dialog.connect_closed(move |_| {
+            // The monitor takes the limits when it starts.
+            if this.config.borrow().limits() != before && this.monitor.borrow().is_some() {
+                this.start_monitor();
+            }
+        });
 
         let exclusions = adw::PreferencesGroup::builder()
             .title("Exclusions")
@@ -1386,6 +1445,89 @@ impl Ui {
         page.add(&exclusions);
         dialog.add(&page);
         dialog.present(Some(&self.window));
+    }
+
+    fn size_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title("Size limits")
+            .description("Larger files are not checked, and scan results list them.")
+            .build();
+        let config = self.config.borrow().clone();
+        let spin = |title: &str, subtitle: &str, max: u32, value: u32| {
+            let row = adw::SpinRow::with_range(25.0, f64::from(max), 25.0);
+            row.set_title(title);
+            row.set_subtitle(subtitle);
+            row.set_value(f64::from(value));
+            group.add(&row);
+            row
+        };
+        let file = spin("Largest file (MB)", "Up to 2000", limits::MAX_FILE_MB, config.max_file_mb);
+        let scan = spin(
+            "Largest unpacked archive (MB)",
+            "All the data inside one archive; never below the file limit",
+            limits::MAX_SCAN_MB,
+            config.max_scan_mb,
+        );
+        for (row, is_file) in [(&file, true), (&scan, false)] {
+            let this = self.clone();
+            row.connect_value_notify(move |r| {
+                let value = r.value() as u32;
+                {
+                    let mut config = this.config.borrow_mut();
+                    if is_file {
+                        config.max_file_mb = value;
+                    } else {
+                        config.max_scan_mb = value;
+                    }
+                }
+                let saved = this.config.borrow().save();
+                this.report(saved);
+            });
+        }
+
+        // The daemon has its own limits, which only root can change.
+        if engine::daemon_client_installed() {
+            let service_text = |l: Limits| {
+                format!(
+                    "Checks files up to {} MB. Real-time protection and most scans use it.",
+                    l.largest_file() / limits::MIB
+                )
+            };
+            let service = row("ClamAV service", &service_text(limits::service()));
+            if limits::helper().is_some() {
+                let apply = button("Apply limits…", &["flat"]);
+                apply.set_valign(gtk::Align::Center);
+                service.add_suffix(&apply);
+                let (this, service) = (self.clone(), service.clone());
+                apply.connect_clicked(move |apply| {
+                    apply.set_sensitive(false);
+                    let config = this.config.borrow();
+                    let (file, scan) = (config.max_file_mb, config.max_scan_mb);
+                    drop(config);
+                    let (tx, rx) = async_channel::bounded(1);
+                    std::thread::spawn(move || tx.send_blocking(limits::apply_to_service(file, scan)));
+                    let (this, service, apply) = (this.clone(), service.clone(), apply.clone());
+                    glib::spawn_future_local(async move {
+                        if let Ok(result) = rx.recv().await {
+                            match result {
+                                Ok(()) => this.toast("ClamAV service updated; it is reloading"),
+                                Err(e) => this.toast(&e),
+                            }
+                            service.set_subtitle(&service_text(limits::service()));
+                            apply.set_sensitive(true);
+                        }
+                    });
+                });
+            }
+            if limits::helper().is_none() {
+                service.set_subtitle(&format!(
+                    "{}\nInstall the SnatchAV package to change this here, or edit /etc/clamav/clamd.conf.",
+                    service_text(limits::service())
+                ));
+            }
+            group.add(&service);
+        }
+        group
     }
 
     /// The user's exclusions, resolved the same way scanned paths are.
@@ -1461,7 +1603,7 @@ impl Ui {
             .application_icon(crate::APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .comments(format!(
-                "A desktop frontend for ClamAV.\nEngine: {}",
+                "A desktop antivirus app, powered by ClamAV.\nEngine: {}",
                 version.as_deref().unwrap_or("not installed")
             ))
             .build()

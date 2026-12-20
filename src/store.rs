@@ -7,6 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::limits::Limits;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Threat;
@@ -174,6 +175,9 @@ pub struct Config {
     pub close_to_tray: bool,
     pub auto_quarantine: bool,
     pub scan_hidden: bool,
+    /// Size limits in MB; see `limits::Limits`.
+    pub max_file_mb: u32,
+    pub max_scan_mb: u32,
 }
 
 impl Default for Config {
@@ -188,11 +192,17 @@ impl Default for Config {
             close_to_tray: true,
             auto_quarantine: false,
             scan_hidden: true,
+            max_file_mb: 500,
+            max_scan_mb: 1000,
         }
     }
 }
 
 impl Config {
+    pub fn limits(&self) -> Limits {
+        Limits::from_mb(self.max_file_mb, self.max_scan_mb)
+    }
+
     /// Whether closing the window must not end the process.
     pub fn must_keep_running(&self) -> bool {
         self.realtime || self.quick_schedule != Frequency::Off || self.full_schedule != Frequency::Off
@@ -222,6 +232,9 @@ pub struct Record {
     pub scanned: u64,
     pub threats: u64,
     pub unreadable: u64,
+    /// Files not checked because of a size limit.
+    #[serde(default)]
+    pub skipped: u64,
     /// "completed", "cancelled", "failed", or what happened to a real-time hit
     pub outcome: String,
     /// The file involved, for real-time detections.

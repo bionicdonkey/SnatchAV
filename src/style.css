@@ -1,4 +1,5 @@
 .wordmark { font-weight: 800; font-size: 1.12em; }
+.powered-by { font-size: 0.72em; opacity: 0.65; }
 
 /* The status banner carries the colour; the rest of the window stays calm. */
 .hero { border-radius: 20px; padding: 18px 24px; color: white; }

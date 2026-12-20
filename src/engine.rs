@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 
+use crate::limits::{self, Limits};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Engine {
     /// The running `clamd` daemon (signatures already loaded).
@@ -30,6 +32,10 @@ pub struct Threat {
 pub struct Summary {
     pub scanned: u64,
     pub unreadable: u64,
+    /// Files over a size limit: not checked, or only partly.
+    pub too_large: Vec<PathBuf>,
+    /// The largest file the scanner that ran would check, in bytes.
+    pub file_limit: u64,
     pub threats: Vec<Threat>,
     pub cancelled: bool,
     pub seconds: u64,
@@ -71,6 +77,8 @@ pub struct Request {
     pub include_hidden: bool,
     /// Fail rather than fall back to the slow standalone scanner.
     pub require_daemon: bool,
+    /// The user's size limits. The service's own limits also apply to it.
+    pub limits: Limits,
 }
 
 pub fn installed() -> bool {
@@ -176,7 +184,7 @@ fn detect_engine() -> Engine {
     }
 }
 
-fn command(engine: Engine) -> Command {
+fn command(engine: Engine, limits: Limits) -> Command {
     let mut cmd = match engine {
         Engine::Daemon => {
             let mut c = Command::new("clamdscan");
@@ -187,6 +195,9 @@ fn command(engine: Engine) -> Command {
         Engine::Standalone => {
             let mut c = Command::new("clamscan");
             c.args(database_arg());
+            c.arg(format!("--max-filesize={}", limits.file));
+            c.arg(format!("--max-scansize={}", limits.scan));
+            c.arg("--alert-exceeds-max=yes");
             c
         }
     };
@@ -199,6 +210,8 @@ enum Line {
     Found(PathBuf, String),
     Scanned(PathBuf),
     Failed(PathBuf),
+    /// Over a size limit, so not fully checked.
+    TooLarge(PathBuf),
     Other,
 }
 
@@ -211,7 +224,12 @@ fn parse_line(line: &[u8]) -> Line {
         return Line::Other;
     }
     let status = String::from_utf8_lossy(&line[split + 2..]);
-    if let Some(signature) = status.strip_suffix(" FOUND") {
+    if status == "Virus(es) detected ERROR" {
+        // Follows a FOUND line for the same file.
+        Line::Other
+    } else if status.starts_with("Heuristics.Limits.Exceeded") {
+        Line::TooLarge(path)
+    } else if let Some(signature) = status.strip_suffix(" FOUND") {
         Line::Found(path, signature.to_string())
     } else if status == "OK" || status == "Empty file" {
         Line::Scanned(path)
@@ -229,6 +247,7 @@ struct FileList {
     /// Names containing a newline cannot go in the list; they are scanned one by one.
     awkward: Vec<PathBuf>,
     unreadable: u64,
+    too_large: Vec<PathBuf>,
 }
 
 impl Drop for FileList {
@@ -237,7 +256,7 @@ impl Drop for FileList {
     }
 }
 
-fn collect(req: &Request, cancel: &Cancel, tx: &Sender<Event>) -> std::io::Result<FileList> {
+fn collect(req: &Request, largest: u64, cancel: &Cancel, tx: &Sender<Event>) -> std::io::Result<FileList> {
     use std::os::unix::fs::OpenOptionsExt;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -251,7 +270,7 @@ fn collect(req: &Request, cancel: &Cancel, tx: &Sender<Event>) -> std::io::Resul
     ));
     let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&list)?;
     let mut out = BufWriter::new(file);
-    let mut found = FileList { list, listed: 0, awkward: Vec::new(), unreadable: 0 };
+    let mut found = FileList { list, listed: 0, awkward: Vec::new(), unreadable: 0, too_large: Vec::new() };
 
     let mut stack = Vec::new();
     for root in &req.roots {
@@ -293,6 +312,9 @@ fn collect(req: &Request, cancel: &Cancel, tx: &Sender<Event>) -> std::io::Resul
         } else if meta.is_file() {
             if File::open(&path).is_err() {
                 found.unreadable += 1;
+            } else if meta.len() > largest {
+                // The service would report these as clean without reading them.
+                found.too_large.push(path);
             } else if path.as_os_str().as_bytes().contains(&b'\n') {
                 found.awkward.push(path);
             } else {
@@ -384,20 +406,28 @@ fn scan_inner(
     tx: &Sender<Event>,
     summary: &mut Summary,
 ) -> std::io::Result<()> {
-    let files = collect(req, cancel, tx)?;
+    let engine = if req.require_daemon { Engine::Daemon } else { detect_engine() };
+    let limits = match engine {
+        Engine::Daemon => req.limits.min(limits::service()),
+        Engine::Standalone => req.limits,
+    };
+    summary.file_limit = limits.largest_file();
+    let mut files = collect(req, limits.largest_file(), cancel, tx)?;
     summary.unreadable = files.unreadable;
+    summary.too_large = std::mem::take(&mut files.too_large);
     let total = files.listed + files.awkward.len() as u64;
     if cancel.is_cancelled() || total == 0 {
         return Ok(());
     }
 
     let _ = tx.send_blocking(Event::Loading);
-    let engine = if req.require_daemon { Engine::Daemon } else { detect_engine() };
+    // Archives the scanner gives up on are only known once it has run.
+    let skipped_before = summary.too_large.len() as u64;
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut failure = None;
 
     if files.listed > 0 {
-        let mut cmd = command(engine);
+        let mut cmd = command(engine, limits);
         let mut arg = OsString::from("--file-list=");
         arg.push(&files.list);
         cmd.arg(arg);
@@ -418,6 +448,10 @@ fn scan_inner(
                     summary.unreadable += 1;
                     path
                 }
+                Line::TooLarge(path) => {
+                    summary.too_large.push(path.clone());
+                    path
+                }
                 Line::Other => return,
             };
             if last.elapsed() > Duration::from_millis(100) {
@@ -436,23 +470,28 @@ fn scan_inner(
         if cancel.is_cancelled() {
             break;
         }
-        let mut cmd = command(engine);
+        let mut cmd = command(engine, limits);
         cmd.arg("--").arg(path);
         let mut output = Vec::new();
         let (code, _) = run(cmd, cancel, |line| {
             output.extend_from_slice(line);
             output.push(b'\n');
         })?;
-        match code {
-            Some(0) => summary.scanned += 1,
-            Some(1) => {
+        // The name spans lines here, so look for the signature alone.
+        let text = String::from_utf8_lossy(&output);
+        let signature = text
+            .lines()
+            .find_map(|l| l.strip_suffix(" FOUND"))
+            .and_then(|l| l.rsplit_once(": "))
+            .map(|(_, s)| s.to_string());
+        match (code, signature) {
+            (Some(0), _) => summary.scanned += 1,
+            (Some(1), Some(s)) if s.starts_with("Heuristics.Limits.Exceeded") => {
+                summary.too_large.push(path.clone());
+            }
+            (Some(1), signature) => {
                 summary.scanned += 1;
-                let text = String::from_utf8_lossy(&output);
-                let signature = text
-                    .trim_end()
-                    .strip_suffix(" FOUND")
-                    .and_then(|t| t.rsplit_once(": "))
-                    .map_or_else(|| "Unknown threat".into(), |(_, s)| s.to_string());
+                let signature = signature.unwrap_or_else(|| "Unknown threat".into());
                 let threat = Threat { path: path.clone(), signature };
                 summary.threats.push(threat.clone());
                 let _ = tx.send_blocking(Event::Threat(threat));
@@ -463,7 +502,8 @@ fn scan_inner(
 
     if let Some(stderr) = failure.filter(|_| !cancel.is_cancelled()) {
         // Per-file errors also exit 2; only treat it as fatal if files went unaccounted for.
-        if summary.scanned + summary.unreadable < total {
+        let skipped = summary.too_large.len() as u64 - skipped_before;
+        if summary.scanned + summary.unreadable + skipped < total {
             let reason = stderr.lines().last().unwrap_or("the scanner stopped unexpectedly");
             summary.error = Some(reason.to_string());
         }
@@ -472,15 +512,15 @@ fn scan_inner(
 }
 
 /// Blocking scan of a few specific files, for real-time protection.
-pub fn scan_files(files: Vec<PathBuf>, excluded: Vec<PathBuf>) -> Result<Vec<Threat>, String> {
-    let request = Request { roots: files, excluded, include_hidden: true, require_daemon: true };
+pub fn scan_files(files: Vec<PathBuf>, excluded: Vec<PathBuf>, limits: Limits) -> Result<Summary, String> {
+    let request = Request { roots: files, excluded, include_hidden: true, require_daemon: true, limits };
     let (tx, rx) = async_channel::unbounded();
     scan(request, Cancel::default(), tx);
     while let Ok(event) = rx.try_recv() {
         if let Event::Finished(summary) = event {
             return match summary.error {
                 Some(e) if summary.threats.is_empty() => Err(e),
-                _ => Ok(summary.threats),
+                _ => Ok(summary),
             };
         }
     }
@@ -530,6 +570,36 @@ mod tests {
     }
 
     #[test]
+    fn limit_alerts_are_skips_not_threats() {
+        assert_eq!(
+            parse_line(b"/tmp/a.zip: Heuristics.Limits.Exceeded.MaxScanSize FOUND"),
+            Line::TooLarge("/tmp/a.zip".into())
+        );
+        assert_eq!(parse_line(b"/tmp/a: Virus(es) detected ERROR"), Line::Other);
+    }
+
+    #[test]
+    fn oversized_files_are_listed_not_scanned() {
+        let dir = std::env::temp_dir().join(format!("snatchav-big-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Sparse, so it takes no space.
+        File::create(dir.join("big")).unwrap().set_len(2 * limits::MIB).unwrap();
+        fs::write(dir.join("small"), b"hello").unwrap();
+        let request = Request {
+            roots: vec![dir.clone()],
+            excluded: Vec::new(),
+            include_hidden: true,
+            require_daemon: false,
+            limits: Limits::from_mb(1, 1),
+        };
+        let (tx, _rx) = async_channel::unbounded();
+        let found = collect(&request, limits::MIB, &Cancel::default(), &tx).unwrap();
+        assert_eq!(found.listed, 1);
+        assert_eq!(found.too_large, [fs::canonicalize(&dir).unwrap().join("big")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reads_definition_dates_and_warns_when_old() {
         let published = definitions_date("ClamAV 1.5.5/28216/Sat Dec 19 17:27:06 2026").unwrap();
         assert_eq!(published, 1_797_701_226);
@@ -562,6 +632,7 @@ mod tests {
             excluded: vec![dir.join("skip")],
             include_hidden: true,
             require_daemon: false,
+            limits: Limits::from_mb(500, 1000),
         };
         scan(req, Cancel::default(), tx);
         let mut summary = None;
