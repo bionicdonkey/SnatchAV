@@ -1,8 +1,32 @@
-.hero-icon {
-  -gtk-icon-size: 72px;
-  padding: 24px;
+.wordmark { font-weight: 800; font-size: 1.12em; }
+
+/* The status banner carries the colour; the rest of the window stays calm. */
+.hero { border-radius: 20px; padding: 18px 24px; color: white; }
+.hero label { color: white; }
+.hero.good { background: linear-gradient(135deg, @good_a, @good_b); box-shadow: 0 10px 28px alpha(@good_b, 0.35); }
+.hero.warn { background: linear-gradient(135deg, @warn_a, @warn_b); box-shadow: 0 10px 28px alpha(@warn_b, 0.35); }
+.hero.bad { background: linear-gradient(135deg, @bad_a, @bad_b); box-shadow: 0 10px 28px alpha(@bad_b, 0.35); }
+.hero.busy { background: linear-gradient(135deg, @busy_a, @busy_b); box-shadow: 0 10px 28px alpha(@busy_b, 0.35); }
+.hero-title { font-size: 1.75em; font-weight: 800; letter-spacing: -0.01em; }
+.hero-subtitle { font-size: 1.02em; }
+
+.scan-card { padding: 16px 10px; }
+.chip {
   border-radius: 999px;
-  background: alpha(currentColor, 0.1);
+  padding: 11px;
+  -gtk-icon-size: 22px;
+  color: @good_a;
+  background: alpha(@good_a, 0.14);
 }
-.scan-card { padding: 18px 12px; }
-.scan-card image { -gtk-icon-size: 28px; }
+.scan-card.primary { background: linear-gradient(135deg, @good_a, @good_b); color: white; }
+.scan-card.primary label { color: white; }
+.scan-card.primary .chip { color: white; background: alpha(white, 0.2); }
+.scan-card.primary:hover { filter: brightness(1.08); }
+.scan-card:disabled { opacity: 0.45; }
+
+progressbar.scan > trough { min-height: 10px; border-radius: 999px; }
+progressbar.scan > trough > progress {
+  min-height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, @good_a, @busy_a);
+}

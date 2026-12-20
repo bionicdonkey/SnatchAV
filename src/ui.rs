@@ -6,10 +6,11 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+use crate::brand::{self, Health};
 use crate::engine::{self, Cancel, Event, Request, Summary, Threat};
 use crate::realtime::{self, Monitor, Root};
-use crate::store::{self, Config, Quarantine, Record};
-use crate::tray::{Agent, Command, Status};
+use crate::store::{self, Config, Frequency, LastRuns, Quarantine, Record, UnresolvedList};
+use crate::tray::{Agent, Command};
 
 /// One of the path lists in the settings.
 type PathField = fn(&mut Config) -> &mut Vec<PathBuf>;
@@ -26,10 +27,11 @@ pub struct Ui {
     stack: adw::ViewStack,
     home: gtk::Stack,
 
-    hero_icon: gtk::Image,
-    hero_title: gtk::Label,
-    hero_subtitle: gtk::Label,
+    hero: Banner,
     scan_buttons: gtk::Box,
+    attention: gtk::Box,
+    attention_list: gtk::ListBox,
+    unresolved: UnresolvedList,
     realtime_row: adw::SwitchRow,
     definitions: adw::ActionRow,
     update_button: gtk::Button,
@@ -40,9 +42,7 @@ pub struct Ui {
     progress_file: gtk::Label,
     progress_counts: gtk::Label,
 
-    result_icon: gtk::Image,
-    result_title: gtk::Label,
-    result_subtitle: gtk::Label,
+    result: Banner,
     threat_list: gtk::ListBox,
     quarantine_all: gtk::Button,
 
@@ -61,10 +61,103 @@ pub struct Ui {
     /// Folder count and whether the watch budget was hit.
     watching: Cell<(usize, bool)>,
     service: Cell<Option<bool>>,
-    /// A real-time hit the user has not looked at yet.
-    alert: Cell<bool>,
+    /// What the banner last showed; the tray mirrors it.
+    health: Cell<Health>,
     tray: Option<Agent>,
     _hold: gio::ApplicationHoldGuard,
+}
+
+/// The coloured status panel with the shield emblem.
+struct Banner {
+    root: gtk::Box,
+    emblem: gtk::DrawingArea,
+    health: Rc<Cell<Health>>,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+}
+
+fn emblem(size: i32, health: &Rc<Cell<Health>>, sweep: Option<Rc<Cell<f64>>>) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(size)
+        .content_height(size)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    let health = health.clone();
+    area.set_draw_func(move |_, cr, width, height| {
+        let side = f64::from(width.min(height));
+        brand::emblem(cr, side, health.get(), sweep.as_ref().map(|s| s.get()));
+    });
+    area
+}
+
+impl Banner {
+    fn new() -> Self {
+        let health = Rc::new(Cell::new(Health::default()));
+        let emblem = emblem(108, &health, None);
+        let text = |class: &str| {
+            gtk::Label::builder()
+                .css_classes([class])
+                .wrap(true)
+                .xalign(0.0)
+                .build()
+        };
+        let (title, subtitle) = (text("hero-title"), text("hero-subtitle"));
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        words.set_valign(gtk::Align::Center);
+        words.set_hexpand(true);
+        words.append(&title);
+        words.append(&subtitle);
+        let root = gtk::Box::builder().spacing(20).css_classes(["hero"]).build();
+        root.append(&emblem);
+        root.append(&words);
+        Self { root, emblem, health, title, subtitle }
+    }
+
+    fn show(&self, health: Health, title: &str, subtitle: &str) {
+        self.health.set(health);
+        for h in Health::ALL {
+            self.root.remove_css_class(h.class());
+        }
+        self.root.add_css_class(health.class());
+        self.title.set_label(title);
+        self.subtitle.set_label(subtitle);
+        self.emblem.queue_draw();
+    }
+}
+
+/// The scanning emblem, whose radar sweep turns only while it is on screen.
+fn radar() -> gtk::Box {
+    let angle = Rc::new(Cell::new(-std::f64::consts::FRAC_PI_2));
+    let health = Rc::new(Cell::new(Health::Busy));
+    let area = emblem(168, &health, Some(angle.clone()));
+    let tick: Rc<RefCell<Option<gtk::TickCallbackId>>> = Rc::default();
+    let (running, turning) = (tick.clone(), angle.clone());
+    area.connect_map(move |area| {
+        if !area.settings().is_gtk_enable_animations() {
+            return;
+        }
+        let angle = turning.clone();
+        let id = area.add_tick_callback(move |area, clock| {
+            // One turn every 2.4 seconds, independent of frame rate.
+            let seconds = clock.frame_time() as f64 / 1e6;
+            angle.set(seconds / 2.4 * std::f64::consts::TAU);
+            area.queue_draw();
+            glib::ControlFlow::Continue
+        });
+        *running.borrow_mut() = Some(id);
+    });
+    area.connect_unmap(move |_| {
+        if let Some(id) = tick.borrow_mut().take() {
+            id.remove();
+        }
+    });
+    let holder = gtk::Box::builder()
+        .css_classes(["hero", "busy"])
+        .halign(gtk::Align::Center)
+        .build();
+    holder.append(&area);
+    holder
 }
 
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
@@ -87,9 +180,14 @@ fn button(text: &str, classes: &[&str]) -> gtk::Button {
 
 fn scan_card(icon: &str, title: &str, hint: &str) -> gtk::Button {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    content.append(&gtk::Image::from_icon_name(icon));
+    let chip = gtk::Image::builder()
+        .icon_name(icon)
+        .css_classes(["chip"])
+        .halign(gtk::Align::Center)
+        .build();
+    content.append(&chip);
     content.append(&label(title, &["heading"]));
-    content.append(&label(hint, &["caption", "dim-label"]));
+    content.append(&label(hint, &["caption"]));
     gtk::Button::builder()
         .child(&content)
         .css_classes(["card", "scan-card"])
@@ -174,11 +272,7 @@ fn quick_roots() -> Vec<PathBuf> {
         // An unset XDG directory resolves to $HOME, which is not "quick".
         .filter(|d| *d != home)
         .collect();
-    roots.extend([
-        home.join(".local/bin"),
-        store::config_home().join("autostart"),
-        std::env::temp_dir(),
-    ]);
+    roots.extend([home.join(".local/bin"), store::config_home().join("autostart")]);
     roots.retain(|r| r.exists());
     roots
 }
@@ -215,7 +309,14 @@ fn set_autostart(enabled: bool) -> std::io::Result<()> {
         };
     }
     let exe = std::env::current_exe()?;
+    // Linux marks the path this way once the running binary has been replaced.
+    let exe = exe
+        .to_str()
+        .and_then(|e| e.strip_suffix(" (deleted)"))
+        .map_or_else(|| exe.clone(), PathBuf::from);
     std::fs::create_dir_all(path.parent().expect("has parent"))?;
+    // An installed package is found on PATH, so the entry survives moves within it.
+    let exe = if exe.starts_with("/usr") { PathBuf::from("snatchav") } else { exe };
     std::fs::write(
         path,
         format!(
@@ -229,25 +330,28 @@ fn set_autostart(enabled: bool) -> std::io::Result<()> {
 impl Ui {
     pub fn new(app: &adw::Application) -> Rc<Self> {
         let css = gtk::CssProvider::new();
-        css.load_from_string(include_str!("style.css"));
+        css.connect_parsing_error(|_, section, error| eprintln!("style.css {}: {error}", section.to_str()));
+        css.load_from_string(&(brand::css_colors() + include_str!("style.css")));
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
         // Home: idle
-        let hero_icon = gtk::Image::builder()
-            .css_classes(["hero-icon"])
-            .halign(gtk::Align::Center)
-            .build();
-        let hero_title = label("", &["title-1"]);
-        let hero_subtitle = label("", &["dim-label"]);
+        let hero = Banner::new();
         let scan_buttons = gtk::Box::builder().spacing(12).homogeneous(true).build();
         let quick = scan_card("system-search-symbolic", "Quick Scan", "Downloads & startup");
-        let full = scan_card("drive-harddisk-symbolic", "Full Scan", "Entire system");
+        let full = scan_card("drive-harddisk-symbolic", "Full Scan", "All local files");
         let custom = scan_card("folder-open-symbolic", "Custom Scan", "Choose a folder");
+        quick.add_css_class("primary");
         for b in [&quick, &full, &custom] {
             scan_buttons.append(b);
         }
+        let attention = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let attention_title = label("Needs attention", &["heading"]);
+        attention_title.set_halign(gtk::Align::Start);
+        let attention_list = boxed_list();
+        attention.append(&attention_title);
+        attention.append(&attention_list);
         let realtime_row = adw::SwitchRow::builder().title("Real-time protection").build();
         let definitions = row("Virus definitions", "");
         let update_button = button("Update", &[]);
@@ -259,9 +363,8 @@ impl Ui {
         info.append(&last_scan);
         let idle = column();
         for w in [
-            hero_icon.upcast_ref::<gtk::Widget>(),
-            hero_title.upcast_ref(),
-            hero_subtitle.upcast_ref(),
+            hero.root.upcast_ref::<gtk::Widget>(),
+            attention.upcast_ref(),
             scan_buttons.upcast_ref(),
             info.upcast_ref(),
         ] {
@@ -270,7 +373,8 @@ impl Ui {
 
         // Home: scanning
         let progress_title = label("", &["title-2"]);
-        let progress_bar = gtk::ProgressBar::new();
+        let progress_bar = gtk::ProgressBar::builder().css_classes(["scan"]).build();
+        let radar = radar();
         let progress_file = gtk::Label::builder()
             .css_classes(["caption", "dim-label"])
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
@@ -280,7 +384,8 @@ impl Ui {
         let scanning = column();
         scanning.set_valign(gtk::Align::Center);
         for w in [
-            progress_title.upcast_ref::<gtk::Widget>(),
+            radar.upcast_ref::<gtk::Widget>(),
+            progress_title.upcast_ref(),
             progress_bar.upcast_ref(),
             progress_file.upcast_ref(),
             progress_counts.upcast_ref(),
@@ -290,12 +395,7 @@ impl Ui {
         }
 
         // Home: results
-        let result_icon = gtk::Image::builder()
-            .css_classes(["hero-icon"])
-            .halign(gtk::Align::Center)
-            .build();
-        let result_title = label("", &["title-1"]);
-        let result_subtitle = label("", &["dim-label"]);
+        let result = Banner::new();
         let threat_list = boxed_list();
         let quarantine_all = button("Quarantine All", &["pill", "destructive-action"]);
         let done = button("Done", &["pill"]);
@@ -304,9 +404,7 @@ impl Ui {
         actions.append(&done);
         let results = column();
         for w in [
-            result_icon.upcast_ref::<gtk::Widget>(),
-            result_title.upcast_ref(),
-            result_subtitle.upcast_ref(),
+            result.root.upcast_ref::<gtk::Widget>(),
             threat_list.upcast_ref(),
             actions.upcast_ref(),
         ] {
@@ -348,6 +446,16 @@ impl Ui {
             .policy(adw::ViewSwitcherPolicy::Wide)
             .build();
         let header = adw::HeaderBar::builder().title_widget(&switcher).build();
+        let brand_mark = gtk::DrawingArea::builder()
+            .content_width(22)
+            .content_height(22)
+            .valign(gtk::Align::Center)
+            .build();
+        brand_mark.set_draw_func(|_, cr, w, h| brand::shield(cr, f64::from(w.min(h)), Health::Good, false));
+        let brand_box = gtk::Box::builder().spacing(8).margin_start(6).build();
+        brand_box.append(&brand_mark);
+        brand_box.append(&gtk::Label::builder().label("SnatchAV").css_classes(["wordmark"]).build());
+        header.pack_start(&brand_box);
         let menu = gio::Menu::new();
         menu.append(Some("Preferences"), Some("app.preferences"));
         menu.append(Some("About SnatchAV"), Some("app.about"));
@@ -363,7 +471,7 @@ impl Ui {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("SnatchAV")
-            .default_width(720)
+            .default_width(800)
             .default_height(660)
             .width_request(460)
             .height_request(400)
@@ -379,10 +487,11 @@ impl Ui {
             toasts,
             stack,
             home,
-            hero_icon,
-            hero_title,
-            hero_subtitle,
+            hero,
             scan_buttons,
+            attention,
+            attention_list,
+            unresolved: UnresolvedList::new(),
             realtime_row,
             definitions,
             update_button,
@@ -391,9 +500,7 @@ impl Ui {
             progress_bar,
             progress_file,
             progress_counts,
-            result_icon,
-            result_title,
-            result_subtitle,
+            result,
             threat_list,
             quarantine_all,
             quarantine_page,
@@ -409,7 +516,7 @@ impl Ui {
             monitor: RefCell::default(),
             watching: Cell::default(),
             service: Cell::default(),
-            alert: Cell::default(),
+            health: Cell::default(),
             tray,
             _hold: app.hold(),
         });
@@ -423,19 +530,7 @@ impl Ui {
         let this = ui.clone();
         stop.connect_clicked(move |_| this.stop());
         let this = ui.clone();
-        done.connect_clicked(move |_| {
-            let left = this.pending.borrow().len() as u64;
-            if left == 0 {
-                this.dismiss_results();
-                return;
-            }
-            this.confirm(
-                &format!("Leave {} in place?", plural(left, "threat")),
-                "Flagged files that are not quarantined stay where they are, and SnatchAV will not keep a list of them.",
-                "Leave",
-                |this| this.dismiss_results(),
-            );
-        });
+        done.connect_clicked(move |_| this.dismiss_results());
         let this = ui.clone();
         ui.quarantine_all.connect_clicked(move |_| this.quarantine_pending());
         let this = ui.clone();
@@ -453,7 +548,7 @@ impl Ui {
             // running (launching the app again reopens the window).
             let tray_ok = this.tray.as_ref().is_some_and(Agent::visible);
             let config = this.config.borrow().clone();
-            if config.realtime || (tray_ok && config.close_to_tray) {
+            if config.must_keep_running() || (tray_ok && config.close_to_tray) {
                 w.set_visible(false);
                 glib::Propagation::Stop
             } else {
@@ -494,12 +589,89 @@ impl Ui {
             ui.start_monitor();
         }
 
+        ui.start_scheduler();
+
         ui.home.set_visible_child_name("idle");
         ui.available.set(engine::installed());
         ui.refresh_status();
         ui.refresh_quarantine();
         ui.refresh_history();
+        ui.update_tray();
         ui
+    }
+
+    fn start_scheduler(self: &Rc<Self>) {
+        // Wait a little so logging in does not start a scan straight away.
+        let delay = std::env::var("SNATCHAV_SCHEDULE_DELAY").ok().and_then(|v| v.parse().ok());
+        let (first, every) = delay.map_or((120, 600), |d| (d, d));
+        let this = self.clone();
+        glib::timeout_add_seconds_local_once(first, move || {
+            this.run_due_scans();
+            let again = this.clone();
+            glib::timeout_add_seconds_local(every, move || {
+                again.run_due_scans();
+                // Definitions age, and updates arrive, without any event here.
+                again.refresh_status();
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
+    fn run_due_scans(self: &Rc<Self>) {
+        let config = self.config.borrow().clone();
+        let mut runs = LastRuns::load();
+        let now = store::now();
+        let full = config.full_schedule.is_due(runs.full, now);
+        let quick = config.quick_schedule.is_due(runs.quick, now);
+        if !(full || quick) || !engine::installed() {
+            return;
+        }
+        // Recorded at the start, so cancelling does not bring it straight back.
+        if full {
+            runs.full = now;
+        }
+        if quick {
+            runs.quick = now;
+        }
+        if !self.report(runs.save()) {
+            return;
+        }
+        self.available.set(true);
+        // A full scan covers everything a quick one would.
+        let job = if full {
+            Job { kind: "Scheduled full scan", roots: vec!["/".into()] }
+        } else {
+            Job { kind: "Scheduled quick scan", roots: quick_roots() }
+        };
+        self.queue.borrow_mut().push_back(job);
+        if self.cancel.borrow().is_none() {
+            self.next_job();
+        }
+    }
+
+    fn set_schedule(self: &Rc<Self>, full: bool, frequency: Frequency) {
+        {
+            let mut config = self.config.borrow_mut();
+            let slot = if full { &mut config.full_schedule } else { &mut config.quick_schedule };
+            if *slot == frequency {
+                return;
+            }
+            // Turning a schedule on counts from now rather than scanning at once.
+            if *slot == Frequency::Off {
+                let mut runs = LastRuns::load();
+                *(if full { &mut runs.full } else { &mut runs.quick }) = store::now();
+                let saved = runs.save();
+                drop(config);
+                self.report(saved);
+                config = self.config.borrow_mut();
+            }
+            *(if full { &mut config.full_schedule } else { &mut config.quick_schedule }) = frequency;
+        }
+        let saved = self.config.borrow().save();
+        self.report(saved);
+        if frequency != Frequency::Off {
+            self.report(set_autostart(true));
+        }
     }
 
     fn add_action(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<Self>) + 'static) {
@@ -509,43 +681,41 @@ impl Ui {
         self.app.add_action(&action);
     }
 
-    pub fn present(&self) {
+    pub fn present(self: &Rc<Self>) {
         // ClamAV may have been installed since we started.
         if !self.available.get() && engine::installed() {
             self.available.set(true);
             self.refresh_status();
         }
         self.window.present();
-        if self.alert.replace(false) {
-            self.update_tray();
-        }
     }
 
     fn request_quit(self: &Rc<Self>) {
-        if !self.config.borrow().realtime {
+        if !self.config.borrow().must_keep_running() {
             self.quit();
             return;
         }
         self.window.present();
         self.confirm(
             "Quit SnatchAV?",
-            "Real-time protection will stop until SnatchAV runs again.",
+            "Real-time protection and scheduled scans will stop until SnatchAV runs again.",
             "Quit",
             |this| this.quit(),
         );
     }
 
+    /// Mirrors the banner in the tray, or shows that a scan is running.
     fn update_tray(&self) {
-        let status = if self.cancel.borrow().is_some() {
-            Status::Scanning
-        } else if self.alert.get() || !self.pending.borrow().is_empty() {
-            Status::Threat
-        } else if self.monitor.borrow().is_some() && self.service.get() == Some(true) {
-            Status::Protected
+        let Some(tray) = &self.tray else { return };
+        if self.cancel.borrow().is_some() {
+            tray.set_status(Health::Busy, "Scanning".into(), String::new());
         } else {
-            Status::Idle
-        };
-        self.set_tray(status);
+            tray.set_status(
+                self.health.get(),
+                self.hero.title.label().into(),
+                self.hero.subtitle.label().into(),
+            );
+        }
     }
 
     fn set_realtime(self: &Rc<Self>, on: bool) {
@@ -608,12 +778,14 @@ impl Ui {
         let (outcome, handled) = if !self.config.borrow().realtime_quarantine {
             ("left in place".to_string(), false)
         } else {
-            match self.quarantine.add(&threat) {
+            match self.isolate(&threat) {
                 Ok(()) => ("quarantined".to_string(), true),
                 Err(e) => (format!("could not quarantine: {e}"), false),
             }
         };
-        self.alert.set(!handled || !self.window.is_active());
+        if !handled {
+            self.report(self.unresolved.add(&threat));
+        }
         self.report(store::add_history(Record {
             when: store::now(),
             kind: "Real-time".into(),
@@ -659,21 +831,7 @@ impl Ui {
         }
     }
 
-    fn set_tray(&self, status: Status) {
-        if let Some(tray) = &self.tray {
-            tray.set_status(status);
-        }
-    }
-
-    fn set_hero(image: &gtk::Image, icon: &str, class: &str) {
-        image.set_icon_name(Some(icon));
-        for old in ["success", "warning", "error"] {
-            image.remove_css_class(old);
-        }
-        image.add_css_class(class);
-    }
-
-    fn refresh_status(&self) {
+    fn refresh_status(self: &Rc<Self>) {
         let version = engine::version();
         self.available.set(version.is_some());
         let last = store::history().into_iter().find(|r| r.kind != "Real-time");
@@ -696,33 +854,97 @@ impl Ui {
         // freshclam refuses to run alongside its own service.
         self.update_button.set_visible(version.is_some() && !automatic);
 
-        let (icon, class, title, subtitle) = if version.is_none() {
-            ("dialog-warning-symbolic", "error", "ClamAV is not installed",
+        let waiting = self.refresh_attention();
+        let stale = version
+            .as_deref()
+            .and_then(engine::definitions_date)
+            .and_then(|date| engine::stale_days(date, store::now()));
+        let attention_title = format!("{} need{} attention", plural(waiting as u64, "threat"), if waiting == 1 { "s" } else { "" });
+        let stale_text = stale.map(|days| {
+            let advice = if automatic {
+                "Automatic updates are failing: check journalctl -u clamav-freshclam."
+            } else {
+                "Use Update to download the latest."
+            };
+            format!("They are {days} days old. {advice}")
+        });
+        let (health, title, subtitle) = if version.is_none() {
+            (Health::Bad, "ClamAV is not installed",
              "Install it with: sudo apt install clamav clamav-daemon clamdscan")
         } else if database.is_none() {
-            ("dialog-warning-symbolic", "warning", "Definitions needed",
+            (Health::Warn, "Definitions needed",
              "Download virus definitions before scanning.")
-        } else if last.as_ref().is_some_and(|r| r.threats > 0) {
-            ("security-low-symbolic", "warning", "Threats were found",
-             "Scan again to make sure nothing is left behind.")
+        } else if waiting > 0 {
+            (Health::Bad, attention_title.as_str(),
+             "Quarantine or exclude each one in SnatchAV.")
+        } else if let Some(text) = &stale_text {
+            let health = if stale.is_some_and(|d| d >= 7) { Health::Bad } else { Health::Warn };
+            (health, "Definitions are out of date", text.as_str())
         } else if realtime_on && self.service.get() == Some(false) {
-            ("dialog-warning-symbolic", "warning", "Protection paused",
+            (Health::Warn, "Protection paused",
              "Real-time protection needs the ClamAV service.")
         } else if realtime_on && self.service.get() == Some(true) {
-            ("security-high-symbolic", "success", "Protected",
+            (Health::Good, "Protected",
              "Real-time protection is on.")
         } else if last.is_none() {
-            ("security-medium-symbolic", "warning", "Ready to scan",
+            (Health::Warn, "Ready to scan",
              "Run a quick scan to check the usual places.")
         } else {
-            ("security-high-symbolic", "success", "No threats found",
-             "Your last scan did not detect anything.")
+            (Health::Good, "No threats to deal with",
+             "Nothing is waiting for your attention.")
         };
-        Self::set_hero(&self.hero_icon, icon, class);
-        self.hero_title.set_label(title);
-        self.hero_subtitle.set_label(subtitle);
-        self.hero_subtitle.set_selectable(version.is_none());
+        self.health.set(health);
+        self.hero.show(health, title, subtitle);
+        self.hero.subtitle.set_selectable(version.is_none());
         self.scan_buttons.set_sensitive(version.is_some());
+        self.update_tray();
+    }
+
+    /// Quarantines a file and takes it off the needs-attention list.
+    fn isolate(&self, threat: &Threat) -> std::io::Result<()> {
+        self.quarantine.add(threat)?;
+        self.report(self.unresolved.remove(&threat.path));
+        Ok(())
+    }
+
+    /// Rebuilds the dashboard list and returns how many files are on it.
+    fn refresh_attention(self: &Rc<Self>) -> usize {
+        clear(&self.attention_list);
+        let items = self.unresolved.items();
+        for item in &items {
+            let entry = row(&item.path().to_string_lossy(), &item.signature);
+            let quarantine = button("Quarantine", &["flat", "error"]);
+            let exclude = button("Exclude", &["flat"]);
+            entry.add_suffix(&exclude);
+            entry.add_suffix(&quarantine);
+            self.attention_list.append(&entry);
+
+            let (this, threat) = (self.clone(), item.threat());
+            quarantine.connect_clicked(move |_| {
+                this.report(this.isolate(&threat));
+                this.refresh_quarantine();
+                this.refresh_status();
+                this.update_tray();
+            });
+            let (this, path) = (self.clone(), item.path());
+            exclude.connect_clicked(move |_| {
+                let path = path.clone();
+                this.confirm(
+                    "Exclude this file?",
+                    &format!("{}\n\nIt will stay where it is and be skipped by future scans.", path.display()),
+                    "Exclude",
+                    move |this| {
+                        this.config.borrow_mut().excluded.push(path.clone());
+                        this.report(this.unresolved.remove(&path));
+                        this.apply_paths();
+                        this.refresh_status();
+                        this.update_tray();
+                    },
+                );
+            });
+        }
+        self.attention.set_visible(!items.is_empty());
+        items.len()
     }
 
     fn refresh_protection_row(&self) {
@@ -787,7 +1009,7 @@ impl Ui {
                 &format!("{} · {}", item.signature, when_text(item.when)),
             );
             let restore = button("Restore", &["flat"]);
-            let delete = button("Delete", &["flat", "destructive-action"]);
+            let delete = button("Delete", &["flat", "error"]);
             entry.add_suffix(&restore);
             entry.add_suffix(&delete);
             self.quarantine_list.append(&entry);
@@ -894,7 +1116,7 @@ impl Ui {
         self.progress_file.set_label("");
         self.progress_counts.set_label("Preparing…");
         self.home.set_visible_child_name("scanning");
-        self.set_tray(Status::Scanning);
+        self.update_tray();
 
         let mut excluded: Vec<PathBuf> = vec![self.quarantine.dir().to_path_buf()];
         excluded.extend(["/proc", "/sys", "/dev"].map(PathBuf::from));
@@ -905,6 +1127,13 @@ impl Ui {
             }
         }
         let include_hidden = self.config.borrow().scan_hidden;
+        // Network shares can be huge and slow; scan one by choosing it.
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        excluded.extend(
+            engine::network_mounts(&mounts)
+                .into_iter()
+                .filter(|m| !job.roots.iter().any(|r| r.starts_with(m))),
+        );
         // Picking an excluded item itself (or something inside it) still scans it.
         excluded.extend(self.exclusions().into_iter().filter(|e| {
             !job.roots.iter().any(|r| std::fs::canonicalize(r).is_ok_and(|r| r.starts_with(e)))
@@ -955,20 +1184,22 @@ impl Ui {
         entry.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
         self.threat_list.append(&entry);
         if self.config.borrow().auto_quarantine {
-            match self.quarantine.add(&threat) {
+            match self.isolate(&threat) {
                 Ok(()) => entry.set_subtitle(&format!("{} · quarantined", threat.signature)),
                 Err(e) => {
                     entry.set_subtitle(&format!("{} · could not quarantine: {e}", threat.signature));
+                    self.report(self.unresolved.add(&threat));
                     self.pending.borrow_mut().push((threat, entry));
                 }
             }
             self.refresh_quarantine();
         } else {
+            self.report(self.unresolved.add(&threat));
             self.pending.borrow_mut().push((threat, entry));
         }
     }
 
-    fn dismiss_results(&self) {
+    fn dismiss_results(self: &Rc<Self>) {
         self.pending.borrow_mut().clear();
         self.update_tray();
         self.home.set_visible_child_name("idle");
@@ -979,7 +1210,7 @@ impl Ui {
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let mut failed = Vec::new();
         for (threat, entry) in pending {
-            match self.quarantine.add(&threat) {
+            match self.isolate(&threat) {
                 Ok(()) => entry.set_subtitle(&format!("{} · quarantined", threat.signature)),
                 Err(e) => {
                     entry.set_subtitle(&format!("{} · could not quarantine: {e}", threat.signature));
@@ -989,6 +1220,7 @@ impl Ui {
         }
         self.quarantine_all.set_visible(!failed.is_empty());
         *self.pending.borrow_mut() = failed;
+        self.refresh_status();
         self.update_tray();
         self.refresh_quarantine();
     }
@@ -1013,20 +1245,17 @@ impl Ui {
             path: None,
         }));
 
-        let (icon, class, title) = if threats > 0 {
-            ("security-low-symbolic", "error", format!("{} found", plural(threats, "threat")))
+        let (health, title) = if threats > 0 {
+            (Health::Bad, format!("{} found", plural(threats, "threat")))
         } else if s.error.is_some() {
-            ("dialog-warning-symbolic", "error", "Scan failed".into())
+            (Health::Bad, "Scan failed".into())
         } else if s.cancelled {
-            ("dialog-warning-symbolic", "warning", "Scan cancelled".into())
+            (Health::Warn, "Scan cancelled".into())
         } else if s.scanned == 0 {
-            ("dialog-warning-symbolic", "warning", "Nothing was scanned".into())
+            (Health::Warn, "Nothing was scanned".into())
         } else {
-            ("security-high-symbolic", "success", "No threats found".into())
+            (Health::Good, "No threats found".into())
         };
-        Self::set_hero(&self.result_icon, icon, class);
-        self.result_title.set_label(&title);
-
         let mut detail = format!("{} scanned in {}m {:02}s", plural(s.scanned, "file"), s.seconds / 60, s.seconds % 60);
         if s.unreadable > 0 {
             detail += &format!("\n{} could not be read and were not scanned", plural(s.unreadable, "item"));
@@ -1034,14 +1263,13 @@ impl Ui {
         if let Some(error) = &s.error {
             detail += &format!("\n{error}");
         }
-        self.result_subtitle.set_label(&detail);
+        self.result.show(health, &title, &detail);
         let has_pending = !self.pending.borrow().is_empty();
         self.threat_list.set_visible(self.threat_list.first_child().is_some());
         self.quarantine_all.set_visible(has_pending);
 
         self.refresh_history();
         self.refresh_status();
-        self.update_tray();
         self.home.set_visible_child_name("results");
 
         if !self.window.is_active() {
@@ -1108,6 +1336,28 @@ impl Ui {
         });
 
         page.add(&group);
+
+        let schedule = adw::PreferencesGroup::builder()
+            .title("Scheduled scans")
+            .description("Run while SnatchAV is running; turning one on also starts it at login.")
+            .build();
+        for (title, full, current) in [
+            ("Quick scan", false, config.quick_schedule),
+            ("Full scan", true, config.full_schedule),
+        ] {
+            let combo = adw::ComboRow::builder()
+                .title(title)
+                .model(&gtk::StringList::new(&["Off", "Daily", "Weekly", "Monthly"]))
+                .selected(Frequency::ALL.iter().position(|f| *f == current).unwrap_or(0) as u32)
+                .build();
+            let this = self.clone();
+            combo.connect_selected_notify(move |c| {
+                let chosen = Frequency::ALL.get(c.selected() as usize).copied().unwrap_or_default();
+                this.set_schedule(full, chosen);
+            });
+            schedule.add(&combo);
+        }
+        page.add(&schedule);
 
         let protection = adw::PreferencesGroup::builder()
             .title("Real-time protection")

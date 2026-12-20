@@ -49,9 +49,122 @@ fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Frequency {
+    #[default]
+    Off,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl Frequency {
+    pub const ALL: [Frequency; 4] = [Self::Off, Self::Daily, Self::Weekly, Self::Monthly];
+
+    pub fn is_due(self, last: u64, now: u64) -> bool {
+        let days = match self {
+            Self::Off => return false,
+            Self::Daily => 1,
+            Self::Weekly => 7,
+            Self::Monthly => 30,
+        };
+        now.saturating_sub(last) >= days * 86_400
+    }
+}
+
+/// When each scheduled scan last started.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LastRuns {
+    pub quick: u64,
+    pub full: u64,
+}
+
+impl LastRuns {
+    fn path() -> PathBuf {
+        data_dir().join("schedule.json")
+    }
+
+    pub fn load() -> Self {
+        fs::read(Self::path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        write_private(&Self::path(), &serde_json::to_vec(self)?)
+    }
+}
+
+/// A detected file that is still where it was found.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Unresolved {
+    path: Vec<u8>,
+    pub signature: String,
+    pub when: u64,
+}
+
+impl Unresolved {
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(std::ffi::OsString::from_vec(self.path.clone()))
+    }
+
+    pub fn threat(&self) -> Threat {
+        Threat { path: self.path(), signature: self.signature.clone() }
+    }
+}
+
+pub struct UnresolvedList {
+    file: PathBuf,
+}
+
+impl UnresolvedList {
+    pub fn new() -> Self {
+        Self::at(data_dir().join("unresolved.json"))
+    }
+
+    pub fn at(file: PathBuf) -> Self {
+        Self { file }
+    }
+
+    /// Entries whose file has since gone are left out.
+    pub fn items(&self) -> Vec<Unresolved> {
+        let all: Vec<Unresolved> = fs::read(&self.file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        all.into_iter()
+            // Only a definite "not there" drops an entry, not an unreadable folder.
+            .filter(|u| !matches!(fs::symlink_metadata(u.path()), Err(e) if e.kind() == io::ErrorKind::NotFound))
+            .collect()
+    }
+
+    fn save(&self, items: &[Unresolved]) -> io::Result<()> {
+        write_private(&self.file, &serde_json::to_vec(items)?)
+    }
+
+    pub fn add(&self, threat: &Threat) -> io::Result<()> {
+        let path = threat.path.as_os_str().as_bytes().to_vec();
+        let mut all = self.items();
+        all.retain(|u| u.path != path);
+        all.insert(0, Unresolved { path, signature: threat.signature.clone(), when: now() });
+        self.save(&all)
+    }
+
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        let mut all = self.items();
+        all.retain(|u| u.path() != path);
+        self.save(&all)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
+    pub quick_schedule: Frequency,
+    pub full_schedule: Frequency,
     pub realtime: bool,
     pub realtime_quarantine: bool,
     /// Folders watched in addition to the built-in ones.
@@ -66,6 +179,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            quick_schedule: Frequency::Off,
+            full_schedule: Frequency::Off,
             realtime: false,
             realtime_quarantine: true,
             watched: Vec::new(),
@@ -78,6 +193,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Whether closing the window must not end the process.
+    pub fn must_keep_running(&self) -> bool {
+        self.realtime || self.quick_schedule != Frequency::Off || self.full_schedule != Frequency::Off
+    }
+
     fn path() -> PathBuf {
         config_home().join("snatchav/config.toml")
     }
@@ -328,6 +448,33 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_come_due_after_their_interval() {
+        let day = 86_400;
+        assert!(!Frequency::Off.is_due(0, 100 * day));
+        assert!(!Frequency::Weekly.is_due(day, 7 * day));
+        assert!(Frequency::Weekly.is_due(day, 8 * day));
+    }
+
+    #[test]
+    fn unresolved_threats_persist_until_handled_or_gone() {
+        let root = std::env::temp_dir().join(format!("snatchav-u-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::write(&a, b"x").unwrap();
+        fs::write(&b, b"x").unwrap();
+        let list = UnresolvedList::at(root.join("list.json"));
+        for path in [&a, &b, &a] {
+            list.add(&Threat { path: path.clone(), signature: "Test".into() }).unwrap();
+        }
+        assert_eq!(list.items().len(), 2);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(list.items().len(), 1);
+        list.remove(&a).unwrap();
+        assert!(list.items().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn quarantine_round_trip_keeps_mode_and_never_overwrites() {

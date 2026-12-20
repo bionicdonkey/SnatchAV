@@ -1,3 +1,4 @@
+mod brand;
 mod engine;
 mod realtime;
 mod store;

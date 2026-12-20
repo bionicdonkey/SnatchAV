@@ -3,6 +3,8 @@
 A small GTK 4 / libadwaita frontend for [ClamAV](https://www.clamav.net/) on Linux.
 
 - Quick, full and custom scans with progress and cancel
+- Scheduled quick and full scans
+- A list of unresolved threats on the main screen, and a warning when definitions are old
 - Quarantine with restore and delete, plus scan history
 - Exclusions for files and folders (Preferences), honoured by scans and real-time protection
 - System tray agent
@@ -23,16 +25,35 @@ The Lorin Explorer entry needs a Lorin version with context menu actions.
 
 ## Install
 
+Download the `.deb` from the latest release (Ubuntu 24.04, Zorin OS 18 or newer), then:
+
+```sh
+sudo apt install ./snatchav_*_amd64.deb
+nautilus -q      # load the Files context menu; closes open Files windows
+```
+
+ClamAV is installed with it. If real-time protection says it is waiting for the service right
+after a first install, the daemon started before the definitions had downloaded:
+`sudo systemctl start clamav-daemon`.
+
+The tray icon needs StatusNotifier support (built into Zorin OS and Ubuntu; stock GNOME needs
+the AppIndicator extension).
+
+### From source
+
 ```sh
 sudo apt install clamav clamav-daemon clamdscan python3-nautilus libgtk-4-dev libadwaita-1-dev
 ./install.sh
-nautilus -q
 ```
 
-Needs Rust, GTK 4.14+ and libadwaita 1.5+. The tray icon needs StatusNotifier support
-(built into Zorin OS and Ubuntu; stock GNOME needs the AppIndicator extension).
+This installs for the current user only; `./install.sh --uninstall` removes it. Do that before
+installing the package, or the local copy takes precedence.
 
-`./install.sh --uninstall` removes it.
+## Releasing
+
+Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, commit, and push a
+matching tag such as `v0.2.0`. CI builds the package and publishes the release.
+`packaging/deb/build-deb.sh` builds the same package locally.
 
 ## Command line
 
@@ -48,9 +69,11 @@ A running instance receives these commands.
 ## Notes
 
 - `clamd` is used when it is running (faster start); otherwise `clamscan`.
+- Quick Scan covers Downloads, Desktop, `~/.local/bin` and autostart. Full Scan skips network
+  shares; use Custom Scan to check one.
 - Files the current user cannot read are counted and reported as not scanned.
 - Symbolic links found inside a folder are not followed.
-- ClamAV's own size limits apply to very large files and archives.
+- ClamAV's size limits apply: by default `clamd` skips files over 25 MB and reports them as clean.
 
 ## Tests
 
@@ -58,3 +81,7 @@ A running instance receives these commands.
 cargo test
 SNATCHAV_DB=/path/to/test-signatures cargo test -- --ignored   # needs clamscan
 ```
+
+## Licence
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

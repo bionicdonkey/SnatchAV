@@ -3,6 +3,9 @@ name = "snatchav"
 version = "0.1.0"
 edition = "2021"
 description = "A clean GTK frontend for ClamAV"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/bionicdonkey/SnatchAV"
+publish = false
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }

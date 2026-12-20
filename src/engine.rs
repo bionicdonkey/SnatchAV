@@ -96,6 +96,47 @@ pub fn describe_version(raw: &str) -> (String, Option<String>) {
     (engine, db)
 }
 
+/// When the signatures were published, from `clamscan --version` output.
+/// The time zone is ignored; only the age in days matters.
+pub fn definitions_date(raw: &str) -> Option<u64> {
+    let mut parts = raw.splitn(3, '/').nth(2)?.split_whitespace();
+    let (_weekday, month, day, time, year) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = months.iter().position(|m| *m == month)? as i64 + 1;
+    let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let mut clock = time.split(':').map(|v| v.parse::<i64>().ok());
+    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // Days since 1970-01-01 in the Gregorian calendar.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + m * 60 + s).ok()
+}
+
+/// Age in whole days, when definitions are old enough to warn about.
+pub fn stale_days(published: u64, now: u64) -> Option<u64> {
+    let days = now.saturating_sub(published) / 86_400;
+    (days >= 3).then_some(days)
+}
+
+/// Mount points of network filesystems, from `/proc/mounts` content.
+pub fn network_mounts(table: &str) -> Vec<PathBuf> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (_, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            let remote = ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "davfs", "9p", "ceph"];
+            remote.contains(&kind).then(|| {
+                PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t"))
+            })
+        })
+        .collect()
+}
+
 /// Optional override of the signature directory.
 fn database_arg() -> Option<OsString> {
     std::env::var_os("SNATCHAV_DB").map(|dir| {
@@ -140,7 +181,7 @@ fn command(engine: Engine) -> Command {
         Engine::Daemon => {
             let mut c = Command::new("clamdscan");
             // clamd runs as its own user; pass open descriptors so it can read our files.
-            c.arg("--fdpass");
+            c.args(["--fdpass", "--multiscan"]);
             c
         }
         Engine::Standalone => {
@@ -486,6 +527,22 @@ mod tests {
         assert_eq!(parse_line(b"/tmp/x: OK"), Line::Scanned("/tmp/x".into()));
         assert_eq!(parse_line(b"/tmp/x: Can't open file ERROR"), Line::Failed("/tmp/x".into()));
         assert_eq!(parse_line(b"LibClamAV Warning: something"), Line::Other);
+    }
+
+    #[test]
+    fn reads_definition_dates_and_warns_when_old() {
+        let published = definitions_date("ClamAV 1.5.5/28216/Sat Dec 19 17:27:06 2026").unwrap();
+        assert_eq!(published, 1_797_701_226);
+        assert!(definitions_date("ClamAV 1.5.5/1/Mon Jan  6 09:00:00 2025").is_some());
+        assert_eq!(definitions_date("ClamAV 1.5.5"), None);
+        assert_eq!(stale_days(published, published + 2 * 86_400), None);
+        assert_eq!(stale_days(published, published + 9 * 86_400), Some(9));
+    }
+
+    #[test]
+    fn finds_network_mounts() {
+        let table = "/dev/sda1 / ext4 rw 0 0\n//nas/b /mnt/My\\040Share cifs rw 0 0\n";
+        assert_eq!(network_mounts(table), [PathBuf::from("/mnt/My Share")]);
     }
 
     /// Needs clamscan and SNATCHAV_DB holding a signature for the marker below.
