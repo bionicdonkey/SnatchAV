@@ -19,7 +19,7 @@ jobs:
     permissions:
       contents: write   # creating the release on a tag
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
