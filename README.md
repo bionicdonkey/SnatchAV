@@ -96,6 +96,15 @@ cargo test
 SNATCHAV_DB=/path/to/test-signatures cargo test -- --ignored   # needs clamscan
 ```
 
+## Credits
+
+SnatchAV was written by Claude, Anthropic's AI model (Claude Sonnet 5.5, using Claude Code), at
+the direction of [@bionicdonkey](https://github.com/bionicdonkey), who set the requirements and
+tried it out. It has not had an independent human code review or security audit.
+
+Virus detection is done by [ClamAV](https://www.clamav.net/). SnatchAV is not affiliated with or
+endorsed by the ClamAV project or Cisco.
+
 ## Licence
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
