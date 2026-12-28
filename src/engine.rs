@@ -534,6 +534,16 @@ pub fn service_active(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Runs `$1` (freshclam) with the update service paused, since the two cannot run
+/// at once, and leaves the service as it was. Fixed text: it runs as root.
+const UPDATE_NOW: &str = r#"
+if systemctl is-active --quiet clamav-freshclam; then
+    systemctl stop clamav-freshclam || exit 1
+    trap 'systemctl start clamav-freshclam' EXIT
+fi
+"$1"
+"#;
+
 /// Blocking. Runs freshclam with a polkit prompt.
 pub fn update_definitions() -> Result<(), String> {
     let freshclam = ["/usr/bin/freshclam", "/usr/local/bin/freshclam"]
@@ -541,7 +551,7 @@ pub fn update_definitions() -> Result<(), String> {
         .find(|p| Path::new(p).exists())
         .ok_or("freshclam is not installed")?;
     let out = Command::new("pkexec")
-        .arg(freshclam)
+        .args(["/bin/sh", "-c", UPDATE_NOW, "sh", freshclam])
         .output()
         .map_err(|e| format!("Could not run pkexec: {e}"))?;
     if out.status.success() {

@@ -17,8 +17,9 @@ Only the latest release gets fixes.
 
 ## Scope
 
-Problems in SnatchAV itself belong here, for example in quarantine and restore, the root step
-behind **Apply limits…**, or a file being reported as clean when it was not checked.
+Problems in SnatchAV itself belong here, for example in quarantine and restore, the root steps
+behind **Apply limits…** and **Automatic updates**, or a file being reported as clean when it
+was not checked.
 
 Missed detections, false positives and flaws in the scanning engine belong to
 [ClamAV](https://www.clamav.net/).

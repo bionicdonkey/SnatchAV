@@ -133,11 +133,15 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
 
 /// Blocking. Shows a password prompt.
 pub fn apply_to_service(file_mb: u32, scan_mb: u32) -> Result<(), String> {
+    run_as_root(&["--apply-clamd-limits", &file_mb.to_string(), &scan_mb.to_string()])
+}
+
+/// Runs the installed binary as root with `args`. Blocking.
+pub fn run_as_root(args: &[&str]) -> Result<(), String> {
     let helper = helper().ok_or("Only the installed package can change the service")?;
     let out = Command::new("pkexec")
         .arg(helper)
-        .arg("--apply-clamd-limits")
-        .args([file_mb.to_string(), scan_mb.to_string()])
+        .args(args)
         .output()
         .map_err(|e| format!("Could not run pkexec: {e}"))?;
     if out.status.success() {

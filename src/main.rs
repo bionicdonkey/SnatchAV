@@ -5,6 +5,7 @@ mod realtime;
 mod store;
 mod tray;
 mod ui;
+mod updates;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -18,16 +19,19 @@ pub const APP_ID: &str = "app.snatchav.SnatchAV";
 fn main() -> glib::ExitCode {
     // Runs as root via pkexec, so handle it before any GTK or user settings.
     let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, file, scan] = args.as_slice() {
-        if flag == "--apply-clamd-limits" {
-            return match limits::apply_as_root(file, scan) {
-                Ok(()) => glib::ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{e}");
-                    glib::ExitCode::FAILURE
-                }
-            };
-        }
+    let as_root = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [_, "--apply-clamd-limits", file, scan] => Some(limits::apply_as_root(file, scan)),
+        [_, "--set-definition-updates", checks] => Some(updates::apply_as_root(checks)),
+        _ => None,
+    };
+    if let Some(result) = as_root {
+        return match result {
+            Ok(()) => glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                glib::ExitCode::FAILURE
+            }
+        };
     }
 
     let app = adw::Application::builder()

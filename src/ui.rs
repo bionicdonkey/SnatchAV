@@ -12,6 +12,7 @@ use crate::limits::{self, Limits};
 use crate::realtime::{self, Monitor, Root};
 use crate::store::{self, Config, Frequency, LastRuns, Quarantine, Record, UnresolvedList};
 use crate::tray::{Agent, Command};
+use crate::updates;
 
 /// One of the path lists in the settings.
 type PathField = fn(&mut Config) -> &mut Vec<PathBuf>;
@@ -349,7 +350,7 @@ impl Ui {
         attention.append(&attention_list);
         let realtime_row = adw::SwitchRow::builder().title("Real-time protection").build();
         let definitions = row("Virus definitions", "");
-        let update_button = button("Update", &[]);
+        let update_button = button("Check now", &[]);
         definitions.add_suffix(&update_button);
         let last_scan = row("Last scan", "");
         let info = boxed_list();
@@ -878,8 +879,7 @@ impl Ui {
             (None, true) => "Downloading…".into(),
             (None, false) => "No definitions found".into(),
         });
-        // freshclam refuses to run alongside its own service.
-        self.update_button.set_visible(version.is_some() && !automatic);
+        self.update_button.set_visible(version.is_some());
 
         let waiting = self.refresh_attention();
         let stale = version
@@ -891,7 +891,7 @@ impl Ui {
             let advice = if automatic {
                 "Automatic updates are failing: check journalctl -u clamav-freshclam."
             } else {
-                "Use Update to download the latest."
+                "Use Check now, or turn on automatic updates in Preferences."
             };
             format!("They are {days} days old. {advice}")
         });
@@ -1336,7 +1336,7 @@ impl Ui {
 
     fn update_definitions(self: &Rc<Self>) {
         self.update_button.set_sensitive(false);
-        self.update_button.set_label("Updating…");
+        self.update_button.set_label("Checking…");
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || tx.send_blocking(engine::update_definitions()));
         let this = self.clone();
@@ -1346,7 +1346,7 @@ impl Ui {
                     Ok(()) => this.toast("Virus definitions are up to date"),
                     Err(e) => this.toast(&e),
                 }
-                this.update_button.set_label("Update");
+                this.update_button.set_label("Check now");
                 this.update_button.set_sensitive(true);
                 this.refresh_status();
             }
@@ -1386,6 +1386,7 @@ impl Ui {
         });
 
         page.add(&group);
+        page.add(&self.updates_group());
 
         let schedule = adw::PreferencesGroup::builder()
             .title("Scheduled scans")
@@ -1445,6 +1446,70 @@ impl Ui {
         page.add(&exclusions);
         dialog.add(&page);
         dialog.present(Some(&self.window));
+    }
+
+    fn updates_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title("Virus definitions")
+            .description("Updated by the system, even when SnatchAV is closed.")
+            .build();
+        let installed = updates::available();
+        let current = updates::current();
+        let mut values: Vec<u32> = updates::CHOICES.iter().map(|c| c.0).collect();
+        let mut names: Vec<String> = updates::CHOICES.iter().map(|c| c.1.to_string()).collect();
+        // Keep a setting made elsewhere on show rather than replacing it.
+        if !values.contains(&current) {
+            values.push(current);
+            names.push(format!("{current} times a day"));
+        }
+        let position = |values: &[u32], checks| values.iter().position(|v| *v == checks).unwrap_or(0) as u32;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let combo = adw::ComboRow::builder()
+            .title("Automatic updates")
+            .model(&gtk::StringList::new(&names))
+            .selected(position(&values, current))
+            .build();
+        if !installed {
+            combo.set_subtitle("Needs freshclam: sudo apt install clamav-freshclam");
+            combo.set_sensitive(false);
+        } else if limits::helper().is_none() {
+            combo.set_subtitle("Install the SnatchAV package to change this here, or run: sudo systemctl enable --now clamav-freshclam");
+            combo.set_sensitive(false);
+        }
+        group.add(&combo);
+
+        let this = self.clone();
+        // What the system has, so putting the row back does not ask again.
+        let applied = Rc::new(Cell::new(current));
+        combo.connect_selected_notify(move |combo| {
+            let Some(&checks) = values.get(combo.selected() as usize) else { return };
+            if checks == applied.get() {
+                return;
+            }
+            combo.set_sensitive(false);
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || tx.send_blocking(updates::set(checks)));
+            let (this, combo, applied, values) = (this.clone(), combo.clone(), applied.clone(), values.clone());
+            glib::spawn_future_local(async move {
+                if let Ok(result) = rx.recv().await {
+                    match result {
+                        Ok(()) => {
+                            applied.set(checks);
+                            this.toast(if checks == 0 { "Automatic updates are off" } else { "Automatic updates are on" });
+                        }
+                        Err(e) => {
+                            this.toast(&e);
+                            // It may have failed partway, so ask the system.
+                            applied.set(updates::current());
+                            combo.set_selected(position(&values, applied.get()));
+                        }
+                    }
+                    combo.set_sensitive(true);
+                    this.refresh_status();
+                }
+            });
+        });
+        group
     }
 
     fn size_group(self: &Rc<Self>) -> adw::PreferencesGroup {

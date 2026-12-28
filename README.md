@@ -4,6 +4,7 @@ A small GTK 4 / libadwaita frontend for [ClamAV](https://www.clamav.net/) on Lin
 
 - Quick, full and custom scans with progress and cancel
 - Scheduled quick and full scans
+- Automatic virus definition updates on a schedule, and **Check now** for on demand
 - A list of unresolved threats on the main screen, and a warning when definitions are old
 - Quarantine with restore and delete, plus scan history
 - Exclusions for files and folders (Preferences), honoured by scans and real-time protection
@@ -76,6 +77,12 @@ A running instance receives these commands.
 
 ## Notes
 
+- **Automatic updates** in Preferences (installed package only) turns the system's
+  `clamav-freshclam` service on or off and sets how often it checks, after a password prompt. It
+  keeps running when SnatchAV is closed, and after SnatchAV is removed. The interval is written
+  to `/etc/systemd/system/clamav-freshclam.service.d/snatchav.conf`.
+- **Check now** updates definitions straight away, after a password prompt. If automatic
+  updates are on, their service is paused while it runs.
 - `clamd` is used when it is running (faster start); otherwise `clamscan`.
 - Quick Scan covers Downloads, Desktop, `~/.local/bin` and autostart. Full Scan skips network
   shares; use Custom Scan to check one.
